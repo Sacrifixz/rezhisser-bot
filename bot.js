@@ -28,20 +28,43 @@ const MODEL = 'openai/gpt-oss-20b';
 
 // ─── 4. История диалогов в памяти ─────────────────────────────────────────────
 const histories = {}; // { [chatId]: [messages] }
-const MAX_HISTORY = 20;
+const MAX_HISTORY = 12;
 
 function getHistory(chatId) {
   if (!histories[chatId]) histories[chatId] = [];
   return histories[chatId];
 }
 
+// Убираем поля, которые Groq не принимает обратно в истории
+function cleanMsg(msg) {
+  const out = { role: msg.role };
+  // HTML-игры и простыни текста не тащим в историю целиком
+  const c = msg.content ?? null;
+  out.content = (typeof c === 'string' && c.length > 1500)
+    ? c.slice(0, 1500) + '…[обрезано]'
+    : c;
+  if (msg.tool_calls && msg.tool_calls.length) {
+    out.tool_calls = msg.tool_calls.map(tc => ({
+      id: tc.id,
+      type: 'function',
+      function: { name: tc.function.name, arguments: tc.function.arguments },
+    }));
+  }
+  if (msg.role === 'tool') {
+    out.tool_call_id = msg.tool_call_id;
+    out.name = msg.name;
+    out.content = String(msg.content ?? '');
+  }
+  return out;
+}
 function pushHistory(chatId, msg) {
   const h = getHistory(chatId);
-  h.push(msg);
+  h.push(cleanMsg(msg));
   // Обрезаем с начала, но не разрываем пару assistant(tool_calls) → tool
+  // Обрезаем только по границе реплики юзера — иначе рвём пару tool_calls→tool
   while (h.length > MAX_HISTORY) {
     h.shift();
-    while (h.length && h[0].role === 'tool') h.shift();
+    while (h.length && h[0].role !== 'user') h.shift();
   }
 }
 
@@ -260,8 +283,15 @@ bot.on(message('text'), async (ctx) => {
         max_completion_tokens: 8192,
       });
     } catch (err) {
-      console.error('Groq API:', err);
-      await ctx.reply('Связь с мозгом потеряна, попробуй ещё раз');
+      console.error('Groq API:', err.status, err.message);
+      if (err.status === 429) {
+        await ctx.reply('Лимит запросов. Подожди минуту и напиши снова.');
+      } else if (err.status === 400) {
+        histories[chatId] = [];
+        await ctx.reply('История сбилась, я её очистил. Повтори вопрос.');
+      } else {
+        await ctx.reply('Связь с мозгом потеряна, попробуй ещё раз');
+      }
       return;
     }
 
@@ -322,7 +352,7 @@ bot.on(message('text'), async (ctx) => {
           max_completion_tokens: 2048,
         });
       } catch (err) {
-        console.error('Groq final:', err);
+        console.error('Groq final:', err.status, err.message);
         await ctx.reply('Готово, брат');
         return;
       }
