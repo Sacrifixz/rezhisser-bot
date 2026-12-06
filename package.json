@@ -1,0 +1,18 @@
+{
+  "name": "rezhisser-bot",
+  "version": "1.0.0",
+  "description": "Режиссёр — Telegram-бот с Tool Calling через Groq",
+  "main": "bot.js",
+  "scripts": {
+    "start": "node bot.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "dependencies": {
+    "telegraf": "^4.16.3",
+    "groq-sdk": "^0.37.0",
+    "node-fetch": "^2.7.0",
+    "dotenv": "^16.4.5"
+  }
+}
