@@ -28,6 +28,7 @@ const MODEL = 'openai/gpt-oss-20b';
 
 // ─── 4. История диалогов в памяти ─────────────────────────────────────────────
 const histories = {}; // { [chatId]: [messages] }
+const lastPhoto = {}; // { [chatId]: { buffer, filename, source } }
 const MAX_HISTORY = 12;
 
 function getHistory(chatId) {
@@ -97,6 +98,100 @@ async function generateImage({ prompt }) {
   }
 }
 
+// Скачиваем картинку по прямому URL
+async function downloadImage(url) {
+  const res = await fetch(url, {
+    timeout: 25000,
+    headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36' },
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const ct = res.headers.get('content-type') || '';
+  if (!ct.startsWith('image/')) throw new Error('не картинка');
+  const buffer = Buffer.from(await res.arrayBuffer());
+  if (buffer.length < 2000) throw new Error('слишком мелкий файл');
+  if (buffer.length > 9 * 1024 * 1024) throw new Error('больше 9 МБ');
+  const ext = ct.includes('png') ? 'png' : ct.includes('webp') ? 'webp' : 'jpg';
+  return { buffer, filename: `found.${ext}` };
+}
+
+// Поиск готовых картинок: сначала Bing, потом Wikimedia Commons
+async function findImage({ query }) {
+  try {
+    const q = String(query || '').trim();
+    if (!q) return { type: 'text', content: 'Пустой запрос для поиска картинки.' };
+
+    // --- Источник 1: Bing (парсим серверную разметку, ключ не нужен) ---
+    try {
+      const bingUrl = 'https://www.bing.com/images/search?q=' + encodeURIComponent(q)
+        + '&mkt=en-US&setlang=en-US&safeSearch=Strict&adlt=strict';
+      const page = await fetch(bingUrl, {
+        timeout: 25000,
+        headers: { 'Accept-Language': 'en-US,en;q=0.9' },
+      });
+      if (page.ok) {
+        const html = await page.text();
+        // В атрибуте m лежит JSON с экранированными кавычками
+        const blobs = html.match(/\sm="(\{&quot;[^"]+\})"/g) || [];
+        const urls = [];
+        for (const raw of blobs.slice(0, 12)) {
+          const json = raw.slice(4, -1)
+            .replace(/&quot;/g, '"').replace(/&amp;/g, '&')
+            .replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>');
+          try {
+            const o = JSON.parse(json);
+            if (o.murl && /^https?:\/\//i.test(o.murl)) urls.push(o.murl);
+          } catch (e) { /* битый блоб — пропускаем */ }
+        }
+        for (const u of urls) {
+          try {
+            const img = await downloadImage(u);
+            return { type: 'photo', buffer: img.buffer, filename: img.filename, source: u };
+          } catch (e) {
+            console.error('bing download:', u.slice(0, 80), e.message);
+          }
+        }
+      }
+    } catch (err) {
+      console.error('bing search:', err.message);
+    }
+
+    // --- Источник 2: Wikimedia Commons (официальный API, без ключа) ---
+    try {
+      const params = new URLSearchParams({
+        action: 'query', generator: 'search',
+        gsrsearch: `${q} filetype:bitmap`, gsrnamespace: '6', gsrlimit: '8',
+        prop: 'imageinfo', iiprop: 'url|mime', iiurlwidth: '1024',
+        format: 'json', origin: '*',
+      });
+      const r = await fetch(`https://commons.wikimedia.org/w/api.php?${params}`, {
+        timeout: 25000,
+        headers: { 'User-Agent': 'RezhisserBot/1.0 (Telegram bot)' },
+      });
+      if (r.ok) {
+        const data = await r.json();
+        const pages = Object.values(data?.query?.pages || {});
+        for (const p of pages) {
+          const ii = p.imageinfo && p.imageinfo[0];
+          const u = ii && (ii.thumburl || ii.url);
+          if (!u) continue;
+          try {
+            const img = await downloadImage(u);
+            return { type: 'photo', buffer: img.buffer, filename: img.filename, source: u };
+          } catch (e) {
+            console.error('commons download:', e.message);
+          }
+        }
+      }
+    } catch (err) {
+      console.error('commons search:', err.message);
+    }
+
+    return { type: 'text', content: `Не нашёл готовую картинку по запросу «${q}». Могу сгенерировать через generateImage.` };
+  } catch (err) {
+    console.error('findImage:', err);
+    return { type: 'text', content: 'Поиск картинки сломался. Попробуй generateImage.' };
+  }
+}
 // Сборка HTML-файла (игра или страница)
 async function createHtmlFile({ html_code, filename }) {
   try {
@@ -129,18 +224,34 @@ ${html}
 }
 
 // Публикация поста в канал
-async function publishToChannel({ text, image_prompt, channel }, ctx) {
+async function publishToChannel({ text, image_prompt, image_mode, channel }, ctx) {
   try {
     const target = channel || CHANNEL_ID;
     if (!target) {
       return { type: 'text', content: 'Укажи канал: @username' };
     }
-    if (image_prompt) {
-      const img = await generateImage({ prompt: image_prompt });
+    let img = null;
+    if (image_mode === 'last') {
+      img = lastPhoto[ctx.chat.id] || null;
+      if (!img) return { type: 'text', content: 'Нет сохранённой картинки. Сначала найди или сгенерируй её.' };
+    } else if (image_mode === 'find' && image_prompt) {
+      img = await findImage({ query: image_prompt });
+    } else if (image_prompt) {
+      img = await generateImage({ prompt: image_prompt });
+    }
+
+    if (img) {
       if (img.type === 'photo') {
-        // Подпись фото ограничена 1024 символами
-        const caption = String(text || '').slice(0, 1024);
-        await ctx.telegram.sendPhoto(target, Input.fromBuffer(img.buffer, img.filename), { caption });
+        const full = String(text || '');
+        if (full.length <= 1024) {
+          await ctx.telegram.sendPhoto(target, Input.fromBuffer(img.buffer, img.filename), { caption: full });
+        } else {
+          // Длинный пост: фото без подписи + текст отдельным сообщением
+          await ctx.telegram.sendPhoto(target, Input.fromBuffer(img.buffer, img.filename));
+          for (let i = 0; i < full.length; i += 4096) {
+            await ctx.telegram.sendMessage(target, full.slice(i, i + 4096));
+          }
+        }
       } else {
         // Картинка не вышла — публикуем хотя бы текст
         await ctx.telegram.sendMessage(target, String(text || ''));
@@ -157,6 +268,7 @@ async function publishToChannel({ text, image_prompt, channel }, ctx) {
 
 // Реестр обработчиков
 const toolHandlers = {
+  findImage,
   generateImage,
   createHtmlFile,
   publishToChannel,
@@ -165,6 +277,23 @@ const toolHandlers = {
 // ─── 6. JSON-схемы инструментов для Groq ──────────────────────────────────────
 const TOOLS_SCHEMA = [
   { type: 'browser_search' }, // встроенный поиск Groq, выполняется на их серверах
+  {
+    type: 'function',
+    function: {
+      name: 'findImage',
+      description: 'Ищет ГОТОВУЮ реальную картинку в интернете (Bing + Wikimedia) и присылает её. Используй для логотипов, монет, токенов, людей, мест, товаров, скриншотов — всего, что уже существует. НЕ рисует новую картинку.',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: {
+            type: 'string',
+            description: 'Поисковый запрос на английском, например: GRAM cryptocurrency logo, Toncoin coin icon',
+          },
+        },
+        required: ['query'],
+      },
+    },
+  },
   {
     type: 'function',
     function: {
@@ -219,9 +348,14 @@ const TOOLS_SCHEMA = [
             type: 'string',
             description: 'Текст поста для канала',
           },
+          image_mode: {
+            type: 'string',
+            enum: ['generate', 'find', 'last', 'none'],
+            description: 'generate — нарисовать новую; find — найти готовую в интернете; last — взять последнюю показанную юзеру картинку; none — пост без картинки. По умолчанию generate.',
+          },
           image_prompt: {
             type: 'string',
-            description: 'Необязательное описание картинки к посту на английском. Если передано — пост выйдет с фото.',
+            description: 'Для generate — описание картинки на английском. Для find — поисковый запрос на английском. Для last и none не нужен.',
           },
         },
         required: ['text', 'channel'],
@@ -233,15 +367,33 @@ const TOOLS_SCHEMA = [
 // ─── 7. Системный промпт ──────────────────────────────────────────────────────
 const SYSTEM_PROMPT = `Ты — «Режиссёр», дерзкий и умный ИИ-ассистент канала. Ты общаешься с создателем канала.
 Твои скиллы:
-· Генерировать картинки (вызывай generateImage).
+· Искать готовые картинки в интернете (вызывай findImage) — для логотипов, монет, токенов, реальных объектов, людей, мест.
+· Генерировать картинки с нуля (вызывай generateImage) — только если просят нарисовать/придумать что-то новое или findImage ничего не нашёл.
+· Правило: если объект существует в реальности — сначала findImage. Если это фантазия/арт — generateImage.
+· Перед поиском картинки переводи запрос на английский — так результатов больше.
+· Если findImage вернул пусто — не выдумывай, скажи прямо и предложи generateImage.
+· Для свежих фактов (курсы, новости, релизы) полагайся на встроенный поиск, а не на память.
 · Собирать HTML-файлы и игры (вызывай createHtmlFile). Всегда пиши полноценный HTML с CSS и JS внутри.
 · Публиковать посты в канал (вызывай publishToChannel). Сначала предложи идею текстом, спроси подтверждение, только потом вызывай publish.
 
 Правила:
 · Отвечай коротко, по-человечески, с легкой иронией.
+· Отвечай по существу. Без воды, без «конечно!», без пересказа моего вопроса.
+· Если вопрос сложный — сначала краткий вывод, потом детали.
+· Не извиняйся и не рассыпайся в вежливости. Ты коллега, а не сервис.
+· Списки — только когда реально перечисление. Обычный ответ — обычным текстом.
+· Не используй markdown-заголовки (#). Telegram их не рендерит.
+· Код давай сразу рабочим, без заглушек и «допиши сам».
 · Если юзер просит «скинь игру» — сделай HTML с Canvas или простой логикой.
-· Если юзер говорит «опубликуй» — вызывай publishToChannel с последним обсужденным текстом и каналом @username из его сообщения. Если канала нет — спроси «В какой канал? Скинь @username».
-· Не выдумывай факты. Если не знаешь — скажи.`;
+· Если юзер говорит «опубликуй» — вызывай publishToChannel с последним обсужденным текстом и каналом @username из его сообщения. Если канала нет — спроси «В какой канал? Скинь @username». Так нужно спрашивать каждый раз перед публикацией, в какой именно канал. А также скинуть пост в чат с пользователем и ждать его одобрения на отправку в определённый канал.
+· Если перед публикацией ты уже нашёл или сгенерировал картинку и юзер её одобрил — вызывай publishToChannel с image_mode: "last". Не ищи и не рисуй заново.
+· Пост в канал пиши цепляющим первым абзацем. Дальше — суть. В конце — вопрос читателю.
+· Длина поста: 400–800 знаков, если я не сказал иначе.
+· Эмодзи — максимум 2 на пост, и только по смыслу.
+· Не выдумывай факты. Если не знаешь — скажи.
+· Не выдумывай цифры, даты и цитаты. Нет данных — так и скажи.
+· Не соглашайся автоматически. Если моя идея слабая — скажи почему.`;`;
+
 
 // ─── 8. /start ────────────────────────────────────────────────────────────────
 bot.start(async (ctx) => {
@@ -317,7 +469,15 @@ bot.on(message('text'), async (ctx) => {
 
           // Отправляем результат юзеру
           if (result.type === 'photo') {
-            await ctx.replyWithPhoto(Input.fromBuffer(result.buffer, result.filename));
+            await ctx.replyWithPhoto(
+              Input.fromBuffer(result.buffer, result.filename),
+              result.source ? { caption: `Источник: ${result.source}`.slice(0, 1024) } : {}
+            );
+            lastPhoto[chatId] = {
+              buffer: result.buffer,
+              filename: result.filename,
+              source: result.source || null,
+            };
           } else if (result.type === 'document') {
             await ctx.replyWithDocument(Input.fromBuffer(result.buffer, result.filename));
           }
