@@ -21,7 +21,7 @@ try {
 }
 
 // ─── 2. Env ───────────────────────────────────────────────────────────────────
-const { BOT_TOKEN, GROQ_API_KEY, CHANNEL_ID } = process.env;
+const { BOT_TOKEN, GROQ_API_KEY, CHANNEL_ID, SERPER_KEY } = process.env;
 if (!BOT_TOKEN || !GROQ_API_KEY) {
   console.error('Нет BOT_TOKEN или GROQ_API_KEY');
   process.exit(1);
@@ -38,7 +38,7 @@ const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 const histories = {};   // { chatId: [messages] }
 const lastPhoto = {};   // { chatId: { buffer, filename, source } }
 const draftPost = {};   // { chatId: { text, channel } } — черновик поста
-const MAX_HISTORY = 12;
+const MAX_HISTORY = 6;
 
 function getHistory(chatId) {
   if (!histories[chatId]) histories[chatId] = [];
@@ -173,6 +173,24 @@ function isRelevant(query, title, url) {
   return hits >= 1;
 }
 
+// Источник 0: Serper.dev — Google Images, 2500 бесплатных запросов
+async function searchSerper(q, fresh) {
+  if (!SERPER_KEY) throw new Error('нет SERPER_KEY');
+  const body = { q: q, gl: 'us', hl: 'en', num: 30 };
+  if (fresh) body.tbs = 'qdr:m';
+  const res = await fetch('https://google.serper.dev/images', {
+    method: 'POST',
+    timeout: 25000,
+    headers: { 'X-API-KEY': SERPER_KEY, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw new Error('serper HTTP ' + res.status);
+  const data = await res.json();
+  const rows = data.images || [];
+  return rows.map(function (r) {
+    return { url: r.imageUrl, title: r.title || '', page: r.link || '' };
+  }).filter(function (r) { return r.url && /^https?:\/\//i.test(r.url); });
+}
 // Источник 1: Bing async — отдаёт готовую разметку без браузера
 async function searchBing(q) {
   const params = new URLSearchParams({
@@ -278,7 +296,10 @@ async function findImage(args) {
   const q = String((args && args.query) || '').trim();
   if (!q) return { type: 'text', content: 'Пустой запрос.' };
 
+  const fresh = !!(args && args.fresh);
   const sources = [
+    { name: 'serper-fresh', fn: function (q) { return searchSerper(q, true); } },
+    { name: 'serper-all', fn: function (q) { return searchSerper(q, false); } },
     { name: 'bing', fn: searchBing },
     { name: 'ddg', fn: searchDDG },
     { name: 'commons', fn: searchCommons },
@@ -473,6 +494,10 @@ const TOOLS_SCHEMA = [
             type: 'string',
             description: 'ТОЧНЫЙ объект поиска на английском. Просили логотип GRAM — пиши "GRAM cryptocurrency logo". Никаких подмен темы.',
           },
+          fresh: {
+            type: 'boolean',
+            description: 'true — только свежие картинки за месяц. Ставь для курсов, графиков, новостей.',
+          },
         },
         required: ['query'],
       },
@@ -631,7 +656,7 @@ bot.on(message('text'), async function (ctx) {
 
     let response;
     try {
-      response = await callGroq(chatId, { tools: true, maxTokens: 4096 });
+      response = await callGroq(chatId, { tools: true, maxTokens: 2048 });
     } catch (err) {
       console.error('Groq API:', err.status, err.message);
       if (err.status === 429) {
