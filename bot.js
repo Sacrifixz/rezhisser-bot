@@ -41,7 +41,7 @@ const CACHE_TTL = 30 * 60 * 1000; // 30 минут
 function cacheKey(text) { return text.trim().toLowerCase().slice(0, 200); }
 const lastPhoto = {};   // { chatId: { buffer, filename, source } }
 const draftPost = {};   // { chatId: { text, channel } } — черновик поста
-const MAX_HISTORY = 6;
+const MAX_HISTORY = 16;
 
 function getHistory(chatId) {
   if (!histories[chatId]) histories[chatId] = [];
@@ -52,7 +52,7 @@ function getHistory(chatId) {
 function cleanMsg(msg) {
   const out = { role: msg.role };
   const c = msg.content == null ? null : msg.content;
-  out.content = (typeof c === 'string' && c.length > 600) ? c.slice(0, 600) + '…' : c;
+  out.content = (typeof c === 'string' && c.length > 2000) ? c.slice(0, 2000) + '…' : c;
   if (msg.tool_calls && msg.tool_calls.length) {
     out.tool_calls = msg.tool_calls.map(function (tc) {
       return {
@@ -666,7 +666,7 @@ bot.on(message('text'), async function (ctx) {
     let response;
     try {
       const needTools = /найди|нарисуй|скинь|сделай|собери|опубликуй|покажи|игра|html|фото|картинк|пост/i.test(userText);
-      response = await callGroq(chatId, { tools: needTools, maxTokens: 2048 });
+      response = await callGroq(chatId, { tools: needTools, maxTokens: 6000 });
     } catch (err) {
       console.error('Groq API:', err.status, err.message);
       if (err.status === 429) {
@@ -729,7 +729,7 @@ bot.on(message('text'), async function (ctx) {
       }
 
       try {
-        response = await callGroq(chatId, { tools: true, maxTokens: 1024 });
+        response = await callGroq(chatId, { tools: true, maxTokens: 3000 });
       } catch (err) {
         console.error('Groq final:', err.status, err.message);
         if (!photoSent) await sendPlain(ctx, 'Готово.');
