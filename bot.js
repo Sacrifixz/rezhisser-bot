@@ -142,7 +142,10 @@ async function findImage({ query }) {
             if (o.murl && /^https?:\/\//i.test(o.murl)) urls.push(o.murl);
           } catch (e) { /* битый блоб — пропускаем */ }
         }
-        for (const u of urls) {
+        // Отсекаем стоковые помойки
+        const junk = /freepik|shutterstock|dreamstime|istockphoto|depositphotos|alamy|123rf|vecteezy|pngtree|pinterest/i;
+        const clean = urls.filter(u => !junk.test(u));
+        for (const u of (clean.length ? clean : urls)) {
           try {
             const img = await downloadImage(u);
             return { type: 'photo', buffer: img.buffer, filename: img.filename, source: u };
@@ -159,7 +162,7 @@ async function findImage({ query }) {
     try {
       const params = new URLSearchParams({
         action: 'query', generator: 'search',
-        gsrsearch: `${q} filetype:bitmap`, gsrnamespace: '6', gsrlimit: '8',
+        gsrsearch: q + ' filetype:bitmap', gsrnamespace: '6', gsrlimit: '10',
         prop: 'imageinfo', iiprop: 'url|mime', iiurlwidth: '1024',
         format: 'json', origin: '*',
       });
@@ -172,7 +175,7 @@ async function findImage({ query }) {
         const pages = Object.values(data?.query?.pages || {});
         for (const p of pages) {
           const ii = p.imageinfo && p.imageinfo[0];
-          const u = ii && (ii.thumburl || ii.url);
+          const u = ii && ii.thumburl; // только растровый превью, не SVG-оригинал
           if (!u) continue;
           try {
             const img = await downloadImage(u);
@@ -371,6 +374,8 @@ const SYSTEM_PROMPT = `Ты — «Режиссёр», дерзкий и умны
 · Генерировать картинки с нуля (вызывай generateImage) — только если просят нарисовать/придумать что-то новое или findImage ничего не нашёл.
 · Правило: если объект существует в реальности — сначала findImage. Если это фантазия/арт — generateImage.
 · Перед поиском картинки переводи запрос на английский — так результатов больше.
+· Вызывая findImage, передавай ТОЧНЫЙ объект из просьбы юзера. Просил GRAM — query "GRAM cryptocurrency logo", не "cat" и не абстракцию.
+· Найденную картинку сначала покажи юзеру в личке. В канал — только после его команды «опубликуй».
 · Если findImage вернул пусто — не выдумывай, скажи прямо и предложи generateImage.
 · Для свежих фактов (курсы, новости, релизы) полагайся на встроенный поиск, а не на память.
 · Собирать HTML-файлы и игры (вызывай createHtmlFile). Всегда пиши полноценный HTML с CSS и JS внутри.
@@ -462,6 +467,7 @@ bot.on(message('text'), async (ctx) => {
 
         try {
           const args = JSON.parse(toolCall.function.arguments || '{}');
+          console.log('TOOL:', name, JSON.stringify(args).slice(0, 300));
           const handler = toolHandlers[name];
           if (!handler) throw new Error(`Неизвестный инструмент: ${name}`);
 
