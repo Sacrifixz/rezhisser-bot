@@ -106,23 +106,24 @@ ${html}
 }
 
 // Публикация поста в канал
-async function publishToChannel({ text, image_prompt }, ctx) {
+async function publishToChannel({ text, image_prompt, channel }, ctx) {
   try {
-    if (!CHANNEL_ID) {
-      return { type: 'text', content: 'CHANNEL_ID не задан в .env — публиковать некуда.' };
+    const target = channel || CHANNEL_ID;
+    if (!target) {
+      return { type: 'text', content: 'Укажи канал: @username' };
     }
     if (image_prompt) {
       const img = await generateImage({ prompt: image_prompt });
       if (img.type === 'photo') {
         // Подпись фото ограничена 1024 символами
         const caption = String(text || '').slice(0, 1024);
-        await ctx.telegram.sendPhoto(CHANNEL_ID, Input.fromBuffer(img.buffer, img.filename), { caption });
+        await ctx.telegram.sendPhoto(target, Input.fromBuffer(img.buffer, img.filename), { caption });
       } else {
         // Картинка не вышла — публикуем хотя бы текст
-        await ctx.telegram.sendMessage(CHANNEL_ID, String(text || ''));
+        await ctx.telegram.sendMessage(target, String(text || ''));
       }
     } else {
-      await ctx.telegram.sendMessage(CHANNEL_ID, String(text || ''));
+      await ctx.telegram.sendMessage(target, String(text || ''));
     }
     return { type: 'text', content: 'Опубликовано' };
   } catch (err) {
@@ -187,6 +188,10 @@ const TOOLS_SCHEMA = [
       parameters: {
         type: 'object',
         properties: {
+          channel: {
+            type: 'string',
+            description: 'Username канала в формате @username. Бери из сообщения юзера.',
+          },
           text: {
             type: 'string',
             description: 'Текст поста для канала',
@@ -196,7 +201,7 @@ const TOOLS_SCHEMA = [
             description: 'Необязательное описание картинки к посту на английском. Если передано — пост выйдет с фото.',
           },
         },
-        required: ['text'],
+        required: ['text', 'channel'],
       },
     },
   },
@@ -212,7 +217,7 @@ const SYSTEM_PROMPT = `Ты — «Режиссёр», дерзкий и умны
 Правила:
 · Отвечай коротко, по-человечески, с легкой иронией.
 · Если юзер просит «скинь игру» — сделай HTML с Canvas или простой логикой.
-· Если юзер говорит «опубликуй» — вызывай publishToChannel с последним обсужденным текстом.
+· Если юзер говорит «опубликуй» — вызывай publishToChannel с последним обсужденным текстом и каналом @username из его сообщения. Если канала нет — спроси «В какой канал? Скинь @username».
 · Не выдумывай факты. Если не знаешь — скажи.`;
 
 // ─── 8. /start ────────────────────────────────────────────────────────────────
