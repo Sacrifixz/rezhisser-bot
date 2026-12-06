@@ -36,6 +36,9 @@ const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 
 // ─── 4. Память диалога ────────────────────────────────────────────────────────
 const histories = {};   // { chatId: [messages] }
+const cache = {};       // { hash: { text, ts } } — кэш ответов Groq
+const CACHE_TTL = 30 * 60 * 1000; // 30 минут
+function cacheKey(text) { return text.trim().toLowerCase().slice(0, 200); }
 const lastPhoto = {};   // { chatId: { buffer, filename, source } }
 const draftPost = {};   // { chatId: { text, channel } } — черновик поста
 const MAX_HISTORY = 6;
@@ -49,7 +52,7 @@ function getHistory(chatId) {
 function cleanMsg(msg) {
   const out = { role: msg.role };
   const c = msg.content == null ? null : msg.content;
-  out.content = (typeof c === 'string' && c.length > 1200) ? c.slice(0, 1200) + '…' : c;
+  out.content = (typeof c === 'string' && c.length > 600) ? c.slice(0, 600) + '…' : c;
   if (msg.tool_calls && msg.tool_calls.length) {
     out.tool_calls = msg.tool_calls.map(function (tc) {
       return {
@@ -572,7 +575,7 @@ const TOOLS_SCHEMA = [
 
 // ─── 12. Системный промпт ─────────────────────────────────────────────────────
 const SYSTEM_PROMPT = [
-  'Ты — «Режиссёр», дерзкий и умный ассистент. Общаешься с создателем канала в личке.',
+  'Ты — Режиссёр, дерзкий ИИ-ассистент. Отвечай обычным текстом без markdown.',
   '',
   'ФОРМАТ ОТВЕТА — САМОЕ ВАЖНОЕ:',
   '· Пиши ОБЫЧНЫМ текстом. Никаких звёздочек, решёток, подчёркиваний, backtick.',
@@ -653,10 +656,17 @@ bot.on(message('text'), async function (ctx) {
   try {
     await ctx.sendChatAction('typing');
     pushHistory(chatId, { role: 'user', content: userText });
+    // Кэш: если такой вопрос уже был — отдаём без Groq
+    const ck = cacheKey(userText);
+    if (!userText.match(/найди|нарисуй|скинь|сделай|опубликуй|собери/i) && cache[ck] && Date.now() - cache[ck].ts < CACHE_TTL) {
+      await sendPlain(ctx, cache[ck].text);
+      return;
+    }
 
     let response;
     try {
-      response = await callGroq(chatId, { tools: true, maxTokens: 2048 });
+      const needTools = /найди|нарисуй|скинь|сделай|собери|опубликуй|покажи|игра|html|фото|картинк|пост/i.test(userText);
+      response = await callGroq(chatId, { tools: needTools, maxTokens: 2048 });
     } catch (err) {
       console.error('Groq API:', err.status, err.message);
       if (err.status === 429) {
@@ -719,7 +729,7 @@ bot.on(message('text'), async function (ctx) {
       }
 
       try {
-        response = await callGroq(chatId, { tools: true, maxTokens: 2048 });
+        response = await callGroq(chatId, { tools: true, maxTokens: 1024 });
       } catch (err) {
         console.error('Groq final:', err.status, err.message);
         if (!photoSent) await sendPlain(ctx, 'Готово.');
@@ -730,7 +740,10 @@ bot.on(message('text'), async function (ctx) {
     }
 
     const finalText = msg.content || (photoSent ? '' : 'Готово.');
-    if (finalText) await sendPlain(ctx, finalText);
+    if (finalText) {
+      await sendPlain(ctx, finalText);
+      if (!msg.tool_calls) cache[ck] = { text: finalText, ts: Date.now() };
+    }
   } catch (err) {
     console.error('handler:', err);
     try { await sendPlain(ctx, 'Что-то пошло не так. Попробуй ещё раз.'); }
